@@ -1,37 +1,59 @@
 from fastapi import FastAPI
-from sentence_transformers import SentenceTransformer
-import faiss
-import numpy as np
+from pydantic import BaseModel
+from data.sqlite3_db import (
+  add_texts as add_texts_to_sqlite3,
+  select_texts as select_texts_from_sqlite3
+)
+from faiss_manager import faiss_manager
+from model.rerank import rerank
+from model.small import (
+  embedding as embedding_to_small_model,
+)
+class EmbeddingRequest(BaseModel):
+  texts: list[str]
 
-from units import ensuer_2d
+class AddRequest(BaseModel):
+  texts: list[str]
+  userid: str
+
+class EmbeddingResponse(BaseModel):
+  results: list[list[float]]
+
+class SearchRequest(BaseModel):
+  query: str
+  k: int = 3
+  userid: str = ''
 
 app = FastAPI()
 
-# 加载模型
-model = SentenceTransformer('BAAI/bge-small-zh')
-
-# 初始化 FAISS
-dim = 1024
-index = faiss.IndexFlatL2(dim)
-
-# save original text
-documents = []
+@app.post('/embedding', response_model=EmbeddingResponse)
+def embedding_api(req: EmbeddingRequest):
+  texts = req.texts
+  return { "results": embedding_to_small_model(texts).tolist() }
 
 @app.post('/add')
-def add_texts(texts: list[str]):
-  global documents
+def add_texts(req: AddRequest):
+  texts = req.texts
+  userid = req.userid
+  # save original texts to sqlite3 DB
+  ids = add_texts_to_sqlite3(texts, userid)
+  vectors = embedding_to_small_model(texts)
+  # add texts' vectors to faiss with sqlite DB ids
+  ids = faiss_manager.add(vectors, ids)
 
-  vectors = ensuer_2d(model.encode(texts))
-  index.add(np.array(vectors))
-
-  documents.extend(texts)
-  return { "status": "ok", "count": len(documents) }
+  return { "status": "ok", "count": len(ids) }
 
 
 @app.post('/search')
-def search(query: str, k: int = 3):
-  q_vec = ensuer_2d(model.encode([query]))
-  D, I = index.search(q_vec, k)
+def search(req: SearchRequest):
+  query = req.query
+  k = req.k or 3
+  userid = req.userid
+  q_vec = embedding_to_small_model([query])
+  _, I = faiss_manager.search(q_vec, 10)
+  ids = I[0]
+  results = select_texts_from_sqlite3(ids, userid)
+  # rerank
+  results = rerank(results, query, k)
 
-  results = [documents[i] for i in I[0]]
   return { "results": results }
